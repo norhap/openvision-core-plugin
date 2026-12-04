@@ -1035,6 +1035,13 @@ msgstr "Administrador Multiboot: la tarjeta SD debe tener al menos 8 MB."
 msgid "Creating image online flash for ofgwrite and recovery eMMC."
 msgstr "Creación de imagen flash en línea para ofgwrite y recovery eMMC."
 
+msgid ""
+"The eMMC image for USB flash could not be created (not enough space or the backup device does not support files larger than 4 GB).\n"
+"Only the image for online flash (ofgwrite) will be created."
+msgstr ""
+"No se pudo crear la imagen eMMC para flash USB (no hay espacio suficiente o el dispositivo de backup no admite ficheros de más de 4 GB).\n"
+"Solo se creará la imagen para flash en línea (ofgwrite)."
+
 msgid "Creating image online flash for ofgwrite."
 msgstr "Creación de imagen flash en línea para ofgwrite."
 

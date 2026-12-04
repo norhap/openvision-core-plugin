@@ -853,6 +853,9 @@ class ImageBackup(Screen):
 		else:
 			self.MTDKERNEL = getMachineMtdKernel()
 			self.MTDROOTFS = getMachineMtdRoot()
+		# disk.img (hd51/h7/h17) is not supported yet, only emmc.img (Edision osmio4k) and usb_update.bin (HiSilicon).
+		self.recoveryEMMC = self.EMMCIMG == "emmc.img" and config.imagemanager.recovery.value and bool(SystemInfo["canMultiBoot"]) and getCurrentImage() == 1
+		self.recoveryBackup = self.recoveryEMMC or self.EMMCIMG == "usb_update.bin" and self.ROOTFSSUBDIR.endswith("1")
 		if getMachineBuild() == "gb7252" or MODEL == "gbx34k":
 			self.GB4Krescue = "rescue.bin"
 		if "sda" in self.MTDKERNEL:
@@ -914,15 +917,11 @@ class ImageBackup(Screen):
 		task.check = lambda: self.Stage2Completed
 		task.weighting = 15
 
-		# not work in emmc.img and disk.img
-		# task = Components.Task.PythonTask(job, _("Backing up eMMC partitions for USB flash. It can take a long time...") if SystemInfo["canBackupEMMC"] and config.imagemanager.recovery.value and getCurrentImage() == 1 or self.EMMCIMG == "usb_update.bin" and self.ROOTFSSUBDIR.endswith("1") else _("EMMC partitions are not included."))
-		task = Components.Task.PythonTask(job, _("Backing up eMMC partitions for USB flash. It can take a long time...") if self.EMMCIMG == "usb_update.bin" and self.ROOTFSSUBDIR.endswith("1") else _("EMMC partitions are not included."))
+		task = Components.Task.PythonTask(job, _("Backing up eMMC partitions for USB flash. It can take a long time...") if self.recoveryBackup else _("EMMC partitions are not included."))
 		task.work = self.doBackup3
 		task.weighting = 5
 
-		# not work in emmc.img and disk.img
-		# task = Components.Task.ConditionTask(job, _("Backing up eMMC partitions for USB flash. It can take a long time...") if SystemInfo["canBackupEMMC"] and config.imagemanager.recovery.value and getCurrentImage() == 1 or self.EMMCIMG == "usb_update.bin" and self.ROOTFSSUBDIR.endswith("1") else _("EMMC partitions are not included."), timeoutCount=2700)
-		task = Components.Task.ConditionTask(job, _("Backing up eMMC partitions for USB flash. It can take a long time...") if self.EMMCIMG == "usb_update.bin" and self.ROOTFSSUBDIR.endswith("1") else _("EMMC partitions are not included."), timeoutCount=2700)
+		task = Components.Task.ConditionTask(job, _("Backing up eMMC partitions for USB flash. It can take a long time...") if self.recoveryBackup else _("EMMC partitions are not included."), timeoutCount=2700)
 		task.check = lambda: self.Stage3Completed
 		task.weighting = 15
 
@@ -1171,113 +1170,38 @@ class ImageBackup(Screen):
 		self.commandMB = []
 		SEEK_CONT = int((getFolderSize(self.TMPMOUNTDIR) / 1024) + 100000)
 		try:
-			if config.imagemanager.recovery.value:  # make eMMC partitions only if config is enabled for disk.img and emmc.img.
-				if self.EMMCIMG == "disk.img" and getCurrentImage() == 1:
-					self.Stage3Completed = True
-					return
-					print("[ImageManager] %s: EMMC Detected." % MODEL)  # boxes with multiple eMMC partitions in class
-					EMMC_IMAGE = "%s/%s" % (self.TMPDIR, self.EMMCIMG)
-					BLOCK_SIZE = 512
-					BLOCK_SECTOR = 2
-					IMAGE_ROOTFS_ALIGNMENT = 1024
-					BOOT_PARTITION_SIZE = 3072
-					KERNEL_PARTITION_SIZE = 8192
-					ROOTFS_PARTITION_SIZE = 1048576
-					EMMC_IMAGE_SIZE = 3817472
-					KERNEL_PARTITION_OFFSET = int(IMAGE_ROOTFS_ALIGNMENT) + int(BOOT_PARTITION_SIZE)
-					ROOTFS_PARTITION_OFFSET = int(KERNEL_PARTITION_OFFSET) + int(KERNEL_PARTITION_SIZE)
-					SECOND_KERNEL_PARTITION_OFFSET = int(ROOTFS_PARTITION_OFFSET) + int(ROOTFS_PARTITION_SIZE)
-					THIRD_KERNEL_PARTITION_OFFSET = int(SECOND_KERNEL_PARTITION_OFFSET) + int(KERNEL_PARTITION_SIZE)
-					FOURTH_KERNEL_PARTITION_OFFSET = int(THIRD_KERNEL_PARTITION_OFFSET) + int(KERNEL_PARTITION_SIZE)
-					MULTI_ROOTFS_PARTITION_OFFSET = int(FOURTH_KERNEL_PARTITION_OFFSET) + int(KERNEL_PARTITION_SIZE)
-					EMMC_IMAGE_SEEK = int(EMMC_IMAGE_SIZE) * int(BLOCK_SECTOR)
-					self.commandMB.append("dd if=/dev/zero of=%s bs=%s count=0 seek=%s" % (EMMC_IMAGE, BLOCK_SIZE, EMMC_IMAGE_SEEK))
-					self.commandMB.append("parted -s %s mklabel gpt" % EMMC_IMAGE)
-					PARTED_END_BOOT = int(IMAGE_ROOTFS_ALIGNMENT) + int(BOOT_PARTITION_SIZE)
-					self.commandMB.append("parted -s %s unit KiB mkpart boot fat16 %s %s" % (EMMC_IMAGE, IMAGE_ROOTFS_ALIGNMENT, PARTED_END_BOOT))
-					PARTED_END_KERNEL1 = int(KERNEL_PARTITION_OFFSET) + int(KERNEL_PARTITION_SIZE)
-					self.commandMB.append("parted -s %s unit KiB mkpart linuxkernel %s %s" % (EMMC_IMAGE, KERNEL_PARTITION_OFFSET, PARTED_END_KERNEL1))
-					PARTED_END_ROOTFS1 = int(ROOTFS_PARTITION_OFFSET) + int(ROOTFS_PARTITION_SIZE)
-					self.commandMB.append("parted -s %s unit KiB mkpart linuxrootfs ext4 %s %s" % (EMMC_IMAGE, ROOTFS_PARTITION_OFFSET, PARTED_END_ROOTFS1))
-					PARTED_END_KERNEL2 = int(SECOND_KERNEL_PARTITION_OFFSET) + int(KERNEL_PARTITION_SIZE)
-					self.commandMB.append("parted -s %s unit KiB mkpart linuxkernel2 %s %s" % (EMMC_IMAGE, SECOND_KERNEL_PARTITION_OFFSET, PARTED_END_KERNEL2))
-					PARTED_END_KERNEL3 = int(THIRD_KERNEL_PARTITION_OFFSET) + int(KERNEL_PARTITION_SIZE)
-					self.commandMB.append("parted -s %s unit KiB mkpart linuxkernel3 %s %s" % (EMMC_IMAGE, THIRD_KERNEL_PARTITION_OFFSET, PARTED_END_KERNEL3))
-					PARTED_END_KERNEL4 = int(FOURTH_KERNEL_PARTITION_OFFSET) + int(KERNEL_PARTITION_SIZE)
-					self.commandMB.append("parted -s %s unit KiB mkpart linuxkernel4 %s %s" % (EMMC_IMAGE, FOURTH_KERNEL_PARTITION_OFFSET, PARTED_END_KERNEL4))
-					try:
-						with open("/proc/swaps", "r") as rd:
-							if "mmcblk0p7" in rd.read():
-								SWAP_PARTITION_OFFSET = int(FOURTH_KERNEL_PARTITION_OFFSET) + int(KERNEL_PARTITION_SIZE)
-								SWAP_PARTITION_SIZE = int(262144)
-								MULTI_ROOTFS_PARTITION_OFFSET = int(SWAP_PARTITION_OFFSET) + int(SWAP_PARTITION_SIZE)
-								self.commandMB.append("parted -s %s unit KiB mkpart swap linux-swap %s %s" % (EMMC_IMAGE, SWAP_PARTITION_OFFSET, SWAP_PARTITION_OFFSET + SWAP_PARTITION_SIZE))
-								self.commandMB.append("parted -s %s unit KiB mkpart userdata ext4 %s 100%%" % (EMMC_IMAGE, MULTI_ROOTFS_PARTITION_OFFSET))
-							else:
-								self.commandMB.append("parted -s %s unit KiB mkpart userdata ext4 %s 100%%" % (EMMC_IMAGE, MULTI_ROOTFS_PARTITION_OFFSET))
-					except Exception:
-						self.commandMB.append("parted -s %s unit KiB mkpart userdata ext4 %s 100%%" % (EMMC_IMAGE, MULTI_ROOTFS_PARTITION_OFFSET))
-
-					BOOT_IMAGE_SEEK = int(IMAGE_ROOTFS_ALIGNMENT) * int(BLOCK_SECTOR)
-					self.commandMB.append("dd if=%s of=%s seek=%s" % (self.MTDBOOT, EMMC_IMAGE, BOOT_IMAGE_SEEK))
-					KERNEL_IMAGE_SEEK = int(KERNEL_PARTITION_OFFSET) * int(BLOCK_SECTOR)
-					self.commandMB.append("dd if=/dev/%s of=%s seek=%s" % (self.MTDKERNEL, EMMC_IMAGE, KERNEL_IMAGE_SEEK))
-					ROOTFS_IMAGE_SEEK = int(ROOTFS_PARTITION_OFFSET) * int(BLOCK_SECTOR)
-					self.commandMB.append("dd if=/dev/%s of=%s seek=%s " % (self.MTDROOTFS, EMMC_IMAGE, ROOTFS_IMAGE_SEEK))
-					self.Console.eBatch(self.commandMB, self.Stage3Complete, debug=False)
-				elif self.EMMCIMG == "emmc.img" and getCurrentImage() == 1:
-					self.Stage3Completed = True
-					return
-					print("[ImageManager] %s: EMMC Detected." % MODEL)  # boxes with multiple eMMC partitions in class
-					EMMC_IMAGE = "%s/%s" % (self.TMPDIR, self.EMMCIMG)
-					IMAGE_ROOTFS_ALIGNMENT = 1024
-					BOOT_PARTITION_SIZE = 3072
-					KERNEL_PARTITION_SIZE = 8192
-					ROOTFS_PARTITION_SIZE = 1898496  # work backup partitions with 848576
-					EMMC_IMAGE_SIZE = 7634944  # work backup partitions with 3817472
-					# ######################################ENUMERATE PARTITIONS ###########################################################
-					KERNEL1_PARTITION_OFFSET = int(IMAGE_ROOTFS_ALIGNMENT) + int(BOOT_PARTITION_SIZE)
-					ROOTFS1_PARTITION_OFFSET = int(KERNEL1_PARTITION_OFFSET) + int(KERNEL_PARTITION_SIZE)
-					KERNEL2_PARTITION_OFFSET = int(ROOTFS1_PARTITION_OFFSET) + int(ROOTFS_PARTITION_SIZE)
-					ROOTFS2_PARTITION_OFFSET = int(KERNEL2_PARTITION_OFFSET) + int(KERNEL_PARTITION_SIZE)
-					KERNEL3_PARTITION_OFFSET = int(ROOTFS2_PARTITION_OFFSET) + int(ROOTFS_PARTITION_SIZE)
-					ROOTFS3_PARTITION_OFFSET = int(KERNEL3_PARTITION_OFFSET) + int(KERNEL_PARTITION_SIZE)
-					KERNEL4_PARTITION_OFFSET = int(ROOTFS3_PARTITION_OFFSET) + int(ROOTFS_PARTITION_SIZE)
-					ROOTFS4_PARTITION_OFFSET = int(KERNEL4_PARTITION_OFFSET) + int(KERNEL_PARTITION_SIZE)
-					# ######################################CREATE PARTITIONS 4 SLOTS#######################################################
-					EMMC_IMAGE_SEEK = int(EMMC_IMAGE_SIZE) * int(IMAGE_ROOTFS_ALIGNMENT)
-					self.commandMB.append("dd if=/dev/zero of=%s bs=1 count=0 seek=%s" % (EMMC_IMAGE, EMMC_IMAGE_SEEK))
-					self.commandMB.append("parted -s %s mklabel gpt" % EMMC_IMAGE)
-					PARTED_END_BOOT = int(IMAGE_ROOTFS_ALIGNMENT) + int(BOOT_PARTITION_SIZE)
-					self.commandMB.append("parted -s %s unit KiB mkpart boot fat16 %s %s" % (EMMC_IMAGE, IMAGE_ROOTFS_ALIGNMENT, PARTED_END_BOOT))
-					self.commandMB.append("parted -s %s set 1 boot on" % EMMC_IMAGE)
-					PARTED_END_KERNEL1 = int(KERNEL1_PARTITION_OFFSET) + int(KERNEL_PARTITION_SIZE)
-					self.commandMB.append("parted -s %s unit KiB mkpart kernel1 %s %s" % (EMMC_IMAGE, KERNEL1_PARTITION_OFFSET, PARTED_END_KERNEL1))
-					PARTED_END_ROOTFS1 = int(ROOTFS1_PARTITION_OFFSET) + int(ROOTFS_PARTITION_SIZE)
-					self.commandMB.append("parted -s %s unit KiB mkpart rootfs1 ext4 %s %s" % (EMMC_IMAGE, ROOTFS1_PARTITION_OFFSET, PARTED_END_ROOTFS1))
-					PARTED_END_KERNEL2 = int(KERNEL2_PARTITION_OFFSET) + int(KERNEL_PARTITION_SIZE)
-					self.commandMB.append("parted -s %s unit KiB mkpart kernel2 %s %s" % (EMMC_IMAGE, KERNEL2_PARTITION_OFFSET, PARTED_END_KERNEL2))
-					PARTED_END_ROOTFS2 = int(ROOTFS2_PARTITION_OFFSET) + int(ROOTFS_PARTITION_SIZE)
-					self.commandMB.append("parted -s %s unit KiB mkpart rootfs2 ext4 %s %s" % (EMMC_IMAGE, ROOTFS2_PARTITION_OFFSET, PARTED_END_ROOTFS2))
-					PARTED_END_KERNEL3 = int(KERNEL3_PARTITION_OFFSET) + int(KERNEL_PARTITION_SIZE)
-					self.commandMB.append("parted -s %s unit KiB mkpart kernel3 %s %s" % (EMMC_IMAGE, KERNEL3_PARTITION_OFFSET, PARTED_END_KERNEL3))
-					PARTED_END_ROOTFS3 = int(ROOTFS3_PARTITION_OFFSET) + int(ROOTFS_PARTITION_SIZE)
-					self.commandMB.append("parted -s %s unit KiB mkpart rootfs3 ext4 %s %s" % (EMMC_IMAGE, ROOTFS3_PARTITION_OFFSET, PARTED_END_ROOTFS3))
-					PARTED_END_KERNEL4 = int(KERNEL4_PARTITION_OFFSET) + int(KERNEL_PARTITION_SIZE)
-					self.commandMB.append("parted -s %s unit KiB mkpart kernel4 %s %s" % (EMMC_IMAGE, KERNEL4_PARTITION_OFFSET, PARTED_END_KERNEL4))
-					PARTED_END_ROOTFS4 = int(ROOTFS4_PARTITION_OFFSET) + int(ROOTFS_PARTITION_SIZE)
-					self.commandMB.append("parted -s %s unit KiB mkpart rootfs4 ext4 %s %s" % (EMMC_IMAGE, ROOTFS4_PARTITION_OFFSET, PARTED_END_ROOTFS4))
-					# ######################################CREATE FULL BACKUP IMAGE SLOT 1 WITH BOOT + KERNEL + ROOTFS IMAGE###############
-					BOOT_IMAGE_BS = int(IMAGE_ROOTFS_ALIGNMENT) * int(IMAGE_ROOTFS_ALIGNMENT)
-					self.commandMB.append("dd conv=notrunc if=%s of=%s seek=1 bs=%s" % (self.MTDBOOT, EMMC_IMAGE, BOOT_IMAGE_BS))
-					KERNEL = int(BOOT_PARTITION_SIZE) * int(IMAGE_ROOTFS_ALIGNMENT)
-					KERNEL_BS = BOOT_IMAGE_BS + KERNEL
-					self.commandMB.append("dd conv=notrunc if=/dev/%s of=%s seek=1 bs=%s" % (self.MTDKERNEL, EMMC_IMAGE, KERNEL_BS))
-					ROOTFS_IMAGE = int(KERNEL_PARTITION_SIZE) * int(IMAGE_ROOTFS_ALIGNMENT)
-					ROOTFS_IMAGE_BS = KERNEL_BS + ROOTFS_IMAGE
-					# self.commandMB.append("dd if=/dev/%s of=%s seek=1 bs=%s" % (self.MTDROOTFS, EMMC_IMAGE, ROOTFS_IMAGE_BS)) # deactive (not work image emmc.img).
-					self.Console.eBatch(self.commandMB, self.Stage3Complete, debug=False)
-			if self.EMMCIMG == "usb_update.bin" and self.ROOTFSSUBDIR.endswith("1"):  # create slot 1 recovery backup image and empty partitions for the remaining slots.
+			if self.recoveryEMMC:  # Same layout as meta-edision osmio4k-emmcimg.bbclass, current image goes to kernel1/rootfs1.
+				print("[ImageManager] %s: Making eMMC image %s" % (MODEL, self.EMMCIMG))
+				EMMC_IMAGE = "%s/%s" % (self.TMPDIR, self.EMMCIMG)
+				ROOTFS_IMAGE = "%s/rootfs.ext4" % self.TMPDIR
+				# Sizes in MiB (bbclass values in KiB: 1024, 3072, 8192, 1898496 and 7634944).
+				IMAGE_ROOTFS_ALIGNMENT = 1
+				BOOT_PARTITION_SIZE = 3
+				KERNEL_PARTITION_SIZE = 8
+				ROOTFS_PARTITION_SIZE = 1854
+				EMMC_IMAGE_SIZE = 7456
+				partitions = [("boot", "fat16", BOOT_PARTITION_SIZE)]
+				for slot in range(1, 5):
+					partitions.append(("kernel%d" % slot, "", KERNEL_PARTITION_SIZE))
+					partitions.append(("rootfs%d" % slot, "ext4", ROOTFS_PARTITION_SIZE))
+				commands = ["dd if=/dev/zero of=%s bs=1048576 count=0 seek=%d" % (EMMC_IMAGE, EMMC_IMAGE_SIZE), "parted -s %s mklabel gpt" % EMMC_IMAGE]
+				offset = IMAGE_ROOTFS_ALIGNMENT
+				offsets = {}
+				for name, fstype, size in partitions:
+					offsets[name] = offset
+					commands.append("parted -s %s unit KiB mkpart %s %s %d %d" % (EMMC_IMAGE, name, fstype, offset * 1024, (offset + size) * 1024))
+					offset += size
+				commands.append("parted -s %s set 1 boot on" % EMMC_IMAGE)
+				commands.append("dd conv=notrunc if=%s of=%s bs=1048576 seek=%d count=%d" % (self.MTDBOOT, EMMC_IMAGE, offsets["boot"], BOOT_PARTITION_SIZE))
+				commands.append("dd conv=notrunc if=/dev/%s of=%s bs=1048576 seek=%d count=%d" % (self.MTDKERNEL, EMMC_IMAGE, offsets["kernel1"], KERNEL_PARTITION_SIZE))
+				# Build a clean ext4 from the mounted rootfs instead of copying the live block device.
+				commands.append("dd if=/dev/zero of=%s bs=1048576 count=0 seek=%d" % (ROOTFS_IMAGE, ROOTFS_PARTITION_SIZE))
+				commands.append("mkfs.ext4 -F -i 4096 -d %s/root %s" % (self.TMPMOUNTDIR, ROOTFS_IMAGE))
+				commands.append("dd conv=notrunc if=%s of=%s bs=1048576 seek=%d" % (ROOTFS_IMAGE, EMMC_IMAGE, offsets["rootfs1"]))
+				# Any failed step (e.g. no space or FAT 4 GiB limit) must not leave a broken emmc.img behind.
+				self.commandMB.append("(%s) ; RET=$? ; rm -f %s ; [ $RET -eq 0 ] || rm -f %s" % (" && ".join(commands), ROOTFS_IMAGE, EMMC_IMAGE))
+				self.Console.eBatch(self.commandMB, self.Stage3Complete, debug=False)
+			elif self.EMMCIMG == "usb_update.bin" and self.ROOTFSSUBDIR.endswith("1"):  # create slot 1 recovery backup image and empty partitions for the remaining slots.
 				print("[ImageManager] %s: Making emmc_partitions.xml" % MODEL)
 				with open("%s/emmc_partitions.xml" % self.TMPDIR, "w") as f:
 					f.write('<?xml version="1.0" encoding="GB2312" ?>\n')
@@ -1323,10 +1247,9 @@ class ImageBackup(Screen):
 				self.commandMB.append('echo "Creating recovery emmc %s image for %s"' % (self.EMMCIMG, MODEL))
 				self.commandMB.append('mkupdate -s 00000003-00000001-01010101 -f %s/emmc_partitions.xml -d %s/%s' % (self.TMPDIR, self.TMPDIR, self.EMMCIMG))
 				self.Console.eBatch(self.commandMB, self.Stage3Complete, debug=False)
-			if not config.imagemanager.recovery.value:
-				if self.EMMCIMG != "usb_update.bin" or self.EMMCIMG == "usb_update.bin" and not self.ROOTFSSUBDIR.endswith("1"):
-					self.Stage3Completed = True
-					print("[ImageManager] Stage 3 bypassed: Complete.")
+			else:
+				self.Stage3Completed = True
+				print("[ImageManager] Stage 3 bypassed: Complete.")
 		except Exception as err:
 			print("[ImageManager] doBackup3 Error: %s" % err)
 			if self.errorCallback:
@@ -1361,6 +1284,10 @@ class ImageBackup(Screen):
 			if self.EMMCIMG in ("emmc.img", "disk.img") and path.exists("%s/%s" % (self.TMPDIR, self.EMMCIMG)):
 				if config.imagemanager.recovery.value:
 					move("%s/%s" % (self.TMPDIR, self.EMMCIMG), "%s%s" % (self.MAINDEST, self.EMMCIMG))  # move img partitions eMMC for flash USB recovery.
+			elif self.recoveryEMMC:
+				print("[ImageManager] Stage5: %s could not be created." % self.EMMCIMG)
+				self.recoveryBackup = False
+				self.session.open(MessageBox, _("The eMMC image for USB flash could not be created (not enough space or the backup device does not support files larger than 4 GB).\nOnly the image for online flash (ofgwrite) will be created."), MessageBox.TYPE_ERROR, timeout=20)
 			if self.EMMCIMG == "usb_update.bin":
 				if path.exists("%s/%s" % (self.TMPDIR, self.EMMCIMG)):
 					move("%s/%s" % (self.TMPDIR, self.EMMCIMG), "%s/%s" % (self.MAINDESTROOT, self.EMMCIMG))
@@ -1430,9 +1357,7 @@ class ImageBackup(Screen):
 							line = defaultprefix + "-" + backupimage + "-" + MODEL + "-" + self.BackupDate
 							fileout.write(line)
 							fileout.close()
-					# not work in emmc.img and disk.img
-					# if self.EMMCIMG in ("emmc.img", "disk.img") and config.imagemanager.recovery.value or self.EMMCIMG == "usb_update.bin" and self.ROOTFSSUBDIR.endswith("1"):
-					if self.EMMCIMG == "usb_update.bin" and self.ROOTFSSUBDIR.endswith("1"):
+					if self.recoveryBackup:
 						self.session.open(MessageBox, _("Creating image online flash for ofgwrite and recovery eMMC."), MessageBox.TYPE_INFO, timeout=10)
 					else:
 						self.session.open(MessageBox, _("Creating image online flash for ofgwrite."), MessageBox.TYPE_INFO, timeout=10)
@@ -1480,9 +1405,7 @@ class ImageBackup(Screen):
 		zipfolder = path.split(self.MAINDESTROOT)
 		try:
 			if self.EMMCIMG in ("emmc.img", "disk.img", "usb_update.bin"):
-				# not work in emmc.img and disk.img
-				# if self.EMMCIMG in ("emmc.img", "disk.img") and config.imagemanager.recovery.value and getCurrentImage() == 1 or self.EMMCIMG == "usb_update.bin" and self.ROOTFSSUBDIR.endswith("1"):
-				if self.EMMCIMG == "usb_update.bin" and self.ROOTFSSUBDIR.endswith("1"):
+				if self.recoveryBackup:
 					self.commandMB.append("7za a -r -bt -bd %s%s-%s-%s-%s_recovery_emmc.zip %s/*" % (self.BackupDirectory, self.IMAGEDISTRO, self.DISTROBUILD, self.MODEL, self.BackupDate, self.MAINDESTROOT))
 				else:
 					self.commandMB.append("7za a -r -bt -bd %s%s-%s-%s-%s%s_ofgwrite.zip %s/*" % (self.BackupDirectory, self.IMAGEDISTRO, self.DISTROBUILD, self.MODEL, self.BackupDate, self.VuSlot0, self.MAINDESTROOT))
