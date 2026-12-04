@@ -27,7 +27,7 @@ from Screens.Standby import TryQuitMainloop
 from Screens.TaskView import JobView
 from Tools.Directories import fileExists, pathExists
 import Tools.CopyFiles
-from Tools.Multiboot import getImagelist, getCurrentImage
+from Tools.Multiboot import getImagelist, getCurrentImage, armKexecFlashProtection, disarmKexecFlashProtection
 from Tools.Notifications import AddPopupWithCallback
 
 kernelfile = getMachineKernelFile()
@@ -166,6 +166,8 @@ class VISIONImageManager(Screen):
 		self.activityTimer.timeout.get().append(self.backupRunning)
 		self.activityTimer.startLongTimer(10)
 		self.Console = Console()
+		self.kexecProtection = False
+		self.flashingCurrentSlot = False
 
 		global BackupTime
 		BackupTime = 0
@@ -420,8 +422,8 @@ class VISIONImageManager(Screen):
 		if not self.sel:
 			return
 		print("[ImageManager][keyRestore] self.sel getCurrentImage", self.sel, "   ", getCurrentImage())
-		if getCurrentImage() == 0 and self.isVuKexecCompatibleImage(self.sel):  # only if Vu multiboot has been enabled and the image is compatible
-			message = (_("Do you want to flash Recovery image?\nThis will change all eMMC slots.") if "VuSlot0" in self.sel else _("This selection will flash the Recovery image.\nWe advise flashing new image to a MultiBoot slot and restoring (default) settings backup.\nSelect \"NO\" to flash a MultiBoot slot."))
+		if SystemInfo["hasKexec"] and getCurrentImage() == 0:
+			message = _("Slot0 (Recovery) cannot be flashed online on Vu+ MultiBoot.\nPlease flash it via USB.") + "\n\n" + _("Do you want to flash a MultiBoot slot instead?")
 			ybox = self.session.openWithCallback(self.keyRestorez0, MessageBox, message, default=False)
 			ybox.setTitle(_("Restore confirmation"))
 		else:
@@ -430,18 +432,7 @@ class VISIONImageManager(Screen):
 	def keyRestorez0(self, retval):
 		print("[ImageManager][keyRestorez0] retval", retval)
 		if retval:
-			message = (_("Do you want to backup eMMC slots?\nThis will add from 1 -> 5 minutes per eMMC slot."))
-			ybox = self.session.openWithCallback(self.keyRestorez1, MessageBox, message, default=False)
-			ybox.setTitle(_("Confirmation copy eMMC slots"))
-		else:
 			self.keyRestore1()
-
-	def keyRestorez1(self, retval):
-		if retval:
-			self.VuKexecCopyimage()
-		else:
-			self.multibootslot = 0												# set slot0 to be flashed
-			self.Console.ePopen("umount /proc/cmdline", self.keyRestore3)		# tell ofgwrite not Vu Multiboot
 
 	def keyRestore1(self):
 		self.HasSDmmc = False
@@ -544,14 +535,15 @@ class VISIONImageManager(Screen):
 
 	def keyRestore6(self, ret):
 		MAINDEST = "%s/%s" % (self.TEMPDESTROOT, imagedir)
+		self.kexecProtection = False
+		self.flashingCurrentSlot = False
 		if ret == 0:
 			CMD = "/usr/bin/ofgwrite -r -k '%s'" % MAINDEST
 			# normal non multiboot receiver
 			if SystemInfo["canMultiBoot"]:
-				if self.multibootslot == 0 and SystemInfo["hasKexec"]:  # reset Vu Multiboot slot0
-					kz0 = getMachineMtdKernel()
-					rz0 = getMachineMtdRoot()
-					CMD = "/usr/bin/ofgwrite -kkz0 -rrz0 '%s'" % MAINDEST  # slot0 treat as kernel/root only multiboot receiver
+				if self.multibootslot == 0 and SystemInfo["hasKexec"]:
+					self.session.open(MessageBox, _("Slot0 (Recovery) cannot be flashed online on Vu+ MultiBoot.\nPlease flash it via USB."), MessageBox.TYPE_ERROR)
+					return
 				elif SystemInfo["HiSilicon"] and SystemInfo["canMultiBoot"][self.multibootslot]["rootsubdir"] is None:  # sf8008 type receiver using SD card in multiboot
 					CMD = "/usr/bin/ofgwrite -r%s -k%s -m0 '%s'" % (self.MTDROOTFS, self.MTDKERNEL, MAINDEST)
 					print("[ImageManager] running commnd:%s slot = %s" % (CMD, self.multibootslot))
@@ -561,38 +553,62 @@ class VISIONImageManager(Screen):
 					if SystemInfo["HasKexecUSB"] and "mmcblk" not in self.MTDROOTFS:
 						CMD = "/usr/bin/ofgwrite -r%s -kzImage -s'%s/linuxrootfs' -m%s '%s'" % (self.MTDROOTFS, MODEL[2:], self.multibootslot, MAINDEST)
 					else:
-						CMD = "/usr/bin/ofgwrite -r%s -kzImage -m%s '%s'" % (self.MTDROOTFS, self.multibootslot, MAINDEST)
+						CMD = "/usr/bin/ofgwrite -k -r -m%s '%s'" % (self.multibootslot, MAINDEST)
 					print("[ImageManager] running commnd:%s slot = %s" % (CMD, self.multibootslot))
+					try:
+						kernelfiles = [name for name in listdir(MAINDEST) if "kernel" in name and ".bin" in name]
+						kernelsize = path.getsize(path.join(MAINDEST, kernelfiles[0])) if len(kernelfiles) == 1 else 0
+					except OSError as err:
+						print("[ImageManager] Unable to inspect image kernel:", err)
+						self.session.open(MessageBox, _("Unable to inspect the image kernel:\n%s") % err, MessageBox.TYPE_ERROR)
+						return
+					self.flashingCurrentSlot = self.multibootslot == getCurrentImage()
+					self.kexecProtection = armKexecFlashProtection(self.multibootslot, kernelsize)
+					if not self.kexecProtection:
+						self.session.openWithCallback(lambda answer: self.runOfgwrite(CMD, answer), MessageBox, _("Unable to prepare slot0 (Recovery) as safe boot during the flash.\nIf the flash fails, the receiver may not boot.\n\nDo you want to flash anyway?"), type=MessageBox.TYPE_YESNO, default=False, simple=True)
+						return
 				else:
 					CMD = "/usr/bin/ofgwrite -r -k -m%s '%s'" % (self.multibootslot, MAINDEST)  # Normal multiboot
 		else:
 			CMD = "/usr/bin/ofgwrite -rmtd4 -kmtd3  %s/" % MAINDEST  # Xtrend ET8500 with OS2 multiboot
+		self.runOfgwrite(CMD)
+
+	def runOfgwrite(self, CMD, answer=True):
+		if not answer:
+			return
 		print("[ImageManager] running commnd:", CMD)
-		self.Console.ePopen(CMD, self.ofgwriteResult)
 		fbClass.getInstance().lock()
+		self.Console.ePopen(CMD, self.ofgwriteResult)
 
 	def ofgwriteResult(self, result, retval, extra_args=None):
 		from Screens.FlashImage import MultibootSelection
 		fbClass.getInstance().unlock()
 		print("[ImageManager] ofgwrite retval:", retval)
+		if self.kexecProtection and (retval != 0 or not self.flashingCurrentSlot):
+			disarmKexecFlashProtection()
+			self.kexecProtection = False
 		if retval == 0:
+			# ofgwrite returns before the running slot is flashed; leave STARTUP on slot0.
+			if SystemInfo["hasKexec"] and self.flashingCurrentSlot:
+				return
 			if SystemInfo["HiSilicon"] and SystemInfo["HasRootSubdir"] is False and self.HasSDmmc is False:  # sf8008 receiver 1 eMMC parition, No SD card
 				self.session.open(TryQuitMainloop, 2)
 			if SystemInfo["canMultiBoot"]:
 				print("[ImageManager] slot %s result %s\n" % (self.multibootslot, str(result)))
-				tmp_dir = tempfile.mkdtemp(prefix="ImageManagerFlash")
-				Console().ePopen("mount %s %s" % (self.mtdboot, tmp_dir))
-				if pathExists(path.join(tmp_dir, "STARTUP")):
-					copyfile(path.join(tmp_dir, SystemInfo["canMultiBoot"][self.multibootslot]["startupfile"].replace("boxmode=12'", "boxmode=1'")), path.join(tmp_dir, "STARTUP"))
-				else:
-					if path.exists(config.imagemanager.backuplocation.value + "/imagebackups/imagerestore"):
-						try:
-							rmtree(config.imagemanager.backuplocation.value + "/imagebackups/imagerestore")
-						except Exception:
-							pass
-				Console().ePopen('umount %s' % tmp_dir)
-				if not path.ismount(tmp_dir):
-					rmdir(tmp_dir)
+				if not SystemInfo["hasKexec"]:
+					tmp_dir = tempfile.mkdtemp(prefix="ImageManagerFlash")
+					Console().ePopen("mount %s %s" % (self.mtdboot, tmp_dir))
+					if pathExists(path.join(tmp_dir, "STARTUP")):
+						copyfile(path.join(tmp_dir, SystemInfo["canMultiBoot"][self.multibootslot]["startupfile"].replace("boxmode=12'", "boxmode=1'")), path.join(tmp_dir, "STARTUP"))
+					else:
+						if path.exists(config.imagemanager.backuplocation.value + "/imagebackups/imagerestore"):
+							try:
+								rmtree(config.imagemanager.backuplocation.value + "/imagebackups/imagerestore")
+							except Exception:
+								pass
+					Console().ePopen('umount %s' % tmp_dir)
+					if not path.ismount(tmp_dir):
+						rmdir(tmp_dir)
 				self.session.openWithCallback(self.close, MultibootSelection)
 			else:
 				self.session.open(TryQuitMainloop, 2)
@@ -614,48 +630,6 @@ class VISIONImageManager(Screen):
 				return True
 			else:
 				return False
-
-	def isVuKexecCompatibleImage(self, name):
-		retval = False
-		if "VuSlot0" in name:
-			retval = True
-		else:
-			name_split = name.split("-")
-			if len(name_split) > 1 and name_split[0] in ("openbh", "openvix", "openvision") and name[-8:] == "_usb.zip":  # "_usb.zip" only in build server images
-				parts = name_split[1].split(".")
-				if len(parts) > 1 and parts[0].isnumeric() and parts[1].isnumeric():
-					version = float(parts[0] + "." + parts[1])
-					if name_split[0] == "openbh" and version > 5.1:
-						retval = True
-					if name_split[0] == "openvix" and (version > 6.3 or version == 6.3 and len(parts) > 2 and parts[2].isnumeric() and int(parts[2]) > 2):  # greater than 6.2.002
-						retval = True
-					if name_split[0] == "openvision":
-						retval = True
-		return retval
-
-	def VuKexecCopyimage(self):
-		installedHDD = False
-		with open("/proc/mounts", "r") as fd:
-			lines = fd.readlines()
-		result = [line.strip().split(" ") for line in lines]
-		print("[ImageManager][VuKexecCopyimage] result", result)
-		for item in result:
-			if '/media/hdd' in item[1] and "/dev/sd" in item[0]:
-				installedHDD = True
-				break
-		if installedHDD and pathExists("/media/hdd"):
-			if not pathExists("/media/hdd/%s" % MODEL):
-				mkdir("/media/hdd/%s" % MODEL)
-			for usbslot in range(1, 4):
-				if pathExists("/linuxrootfs%s" % usbslot):
-					if pathExists("/media/hdd/%s/linuxrootfs%s/" % (MODEL, usbslot)):
-						rmtree("/media/hdd/%s/linuxrootfs%s" % (MODEL, usbslot), ignore_errors=True)
-					Console().ePopen("cp -R /linuxrootfs%s . /media/hdd/%s/" % (usbslot, MODEL))
-		if not installedHDD:
-			self.session.open(MessageBox, _("ImageManager - no HDD unable to backup Vu+ Multiboot eMMC slots"), MessageBox.TYPE_INFO, timeout=5)
-		self.multibootslot = 0												# set slot0 to be flashed
-		self.Console.ePopen("umount /proc/cmdline", self.keyRestore3)		# tell ofgwrite not Vu Multiboot
-
 
 class AutoImageManagerTimer:
 	def __init__(self, session):
