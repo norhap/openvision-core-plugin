@@ -1059,6 +1059,22 @@ msgstr ""
 msgid "Unable to inspect the image kernel:\n%s"
 msgstr "No se pudo comprobar el kernel de la imagen:\n%s"
 
+msgid "Unable to create or verify the eMMC recovery image:\n%s"
+msgstr "No se pudo crear o verificar la imagen de recuperación eMMC:\n%s"
+
+msgid "Checking eMMC recovery backup..."
+msgstr "Comprobando copia de recuperación eMMC..."
+
+msgid ""
+"The eMMC recovery image is too large for USB flash (%s bytes).\n"
+"It must be smaller than 512 MiB. No user files have been excluded."
+msgstr ""
+"La imagen de recuperación eMMC es demasiado grande para el flash USB (%s bytes).\n"
+"Debe ocupar menos de 512 MiB. No se ha excluido ningún archivo del usuario."
+
+msgid "Only the image for online flash (ofgwrite) will be created."
+msgstr "Solo se creará la imagen para flash en línea (ofgwrite)."
+
 msgid ""
 "The eMMC image for USB flash could not be created (not enough space or the backup device does not support files larger than 4 GB).\n"
 "Only the image for online flash (ofgwrite) will be created."

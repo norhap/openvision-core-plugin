@@ -6,6 +6,7 @@ import tempfile
 from boxbranding import getImageType, getImageDistro, getImageVersion, getImageDevBuild, getImageFolder, getImageFileSystem, getMachineBuild, getMachineMtdRoot, getMachineRootFile, getMachineMtdKernel, getMachineKernelFile, getMachineMKUBIFS, getMachineUBINIZE
 from enigma import eTimer, fbClass
 from os import path, stat, system, mkdir, makedirs, listdir, remove, rmdir, statvfs, chmod, walk
+from shlex import quote
 from shutil import rmtree, move, copy, copyfile
 from time import localtime, time, strftime, mktime
 from .__init__ import _, PluginLanguageDomain
@@ -631,6 +632,7 @@ class VISIONImageManager(Screen):
 			else:
 				return False
 
+
 class AutoImageManagerTimer:
 	def __init__(self, session):
 		self.session = session
@@ -774,6 +776,7 @@ class ImageBackup(Screen):
 		Screen.__init__(self, session)
 		self.Console = Console()
 		self.errorCallback = None
+		self.backupJob = None
 		self.BackupDevice = config.imagemanager.backuplocation.value
 		print("[ImageManager] Device: " + self.BackupDevice)
 		self.BackupDirectory = config.imagemanager.backuplocation.value + "/imagebackups/" if not config.imagemanager.backuplocation.value.endswith("/") else config.imagemanager.backuplocation.value + "imagebackups/"
@@ -830,6 +833,7 @@ class ImageBackup(Screen):
 		# disk.img (hd51/h7/h17) is not supported yet, only emmc.img (Edision osmio4k) and usb_update.bin (HiSilicon).
 		self.recoveryEMMC = self.EMMCIMG == "emmc.img" and config.imagemanager.recovery.value and bool(SystemInfo["canMultiBoot"]) and getCurrentImage() == 1
 		self.recoveryBackup = self.recoveryEMMC or self.EMMCIMG == "usb_update.bin" and self.ROOTFSSUBDIR.endswith("1")
+		self.emmcBackupError = ""
 		if getMachineBuild() == "gb7252" or MODEL == "gbx34k":
 			self.GB4Krescue = "rescue.bin"
 		if "sda" in self.MTDKERNEL:
@@ -862,6 +866,7 @@ class ImageBackup(Screen):
 
 	def createBackupJob(self):
 		job = Components.Task.Job(_("Image Manager"))
+		self.backupJob = job
 
 		task = Components.Task.PythonTask(job, _("Setting up..."))
 		task.work = self.JobStart
@@ -927,7 +932,17 @@ class ImageBackup(Screen):
 		task.work = self.BackupComplete
 		task.weighting = 5
 
+		if self.recoveryEMMC:
+			task = Components.Task.ConditionTask(job, _("Checking eMMC recovery backup..."), timeoutCount=1)
+			task.check = self.checkEMMCRecoveryBackup
+			task.weighting = 1
+
 		return job
+
+	def checkEMMCRecoveryBackup(self):
+		if self.emmcBackupError:
+			raise RuntimeError(self.emmcBackupError)
+		return True
 
 	def JobStart(self):
 		try:
@@ -1139,6 +1154,35 @@ class ImageBackup(Screen):
 			self.Stage2Completed = True
 			print("[ImageManager] Stage2: Complete.")
 
+	def prepareEMMCBootImage(self, bootimage, size):
+		with open(self.MTDBOOT, "rb") as source:
+			data = source.read(size)
+		if len(data) != size:
+			raise OSError("Incomplete eMMC boot partition read")
+		with open(bootimage, "wb") as target:
+			target.write(data)
+		self.prepareEMMCImage(bootimage, boot=True)
+
+	def prepareEMMCImage(self, image, boot=False):
+		mountdir = tempfile.mkdtemp(prefix="ImageManagerEMMC")
+		try:
+			Console().ePopen("mount -o loop %s %s" % (quote(image), quote(mountdir)))
+			if not path.ismount(mountdir):
+				raise OSError("Unable to mount the eMMC image %s" % image)
+			if boot:
+				copyfile(path.join(mountdir, "STARTUP_1"), path.join(mountdir, "STARTUP"))
+				marker = path.join(mountdir, "STARTUP_ONCE")
+			else:
+				marker = path.join(mountdir, ".resizerootfs")
+			if path.exists(marker):
+				remove(marker)
+		finally:
+			if path.ismount(mountdir):
+				Console().ePopen("umount %s" % quote(mountdir))
+			if path.ismount(mountdir):
+				raise OSError("Unable to unmount the eMMC image at %s" % mountdir)
+			rmdir(mountdir)
+
 	def doBackup3(self):
 		print("[ImageManager] Stage3: Making eMMC Image.")
 		self.commandMB = []
@@ -1148,12 +1192,14 @@ class ImageBackup(Screen):
 				print("[ImageManager] %s: Making eMMC image %s" % (MODEL, self.EMMCIMG))
 				EMMC_IMAGE = "%s/%s" % (self.TMPDIR, self.EMMCIMG)
 				ROOTFS_IMAGE = "%s/rootfs.ext4" % self.TMPDIR
+				BOOT_IMAGE = "%s/boot.img" % self.TMPDIR
 				# Sizes in MiB (bbclass values in KiB: 1024, 3072, 8192, 1898496 and 7634944).
 				IMAGE_ROOTFS_ALIGNMENT = 1
 				BOOT_PARTITION_SIZE = 3
 				KERNEL_PARTITION_SIZE = 8
 				ROOTFS_PARTITION_SIZE = 1854
 				EMMC_IMAGE_SIZE = 7456
+				self.prepareEMMCBootImage(BOOT_IMAGE, BOOT_PARTITION_SIZE * 1048576)
 				partitions = [("boot", "fat16", BOOT_PARTITION_SIZE)]
 				for slot in range(1, 5):
 					partitions.append(("kernel%d" % slot, "", KERNEL_PARTITION_SIZE))
@@ -1166,15 +1212,14 @@ class ImageBackup(Screen):
 					commands.append("parted -s %s unit KiB mkpart %s %s %d %d" % (EMMC_IMAGE, name, fstype, offset * 1024, (offset + size) * 1024))
 					offset += size
 				commands.append("parted -s %s set 1 boot on" % EMMC_IMAGE)
-				commands.append("dd conv=notrunc if=%s of=%s bs=1048576 seek=%d count=%d" % (self.MTDBOOT, EMMC_IMAGE, offsets["boot"], BOOT_PARTITION_SIZE))
+				commands.append("dd conv=notrunc if=%s of=%s bs=1048576 seek=%d count=%d" % (BOOT_IMAGE, EMMC_IMAGE, offsets["boot"], BOOT_PARTITION_SIZE))
 				commands.append("dd conv=notrunc if=/dev/%s of=%s bs=1048576 seek=%d count=%d" % (self.MTDKERNEL, EMMC_IMAGE, offsets["kernel1"], KERNEL_PARTITION_SIZE))
 				# Build a clean ext4 from the mounted rootfs instead of copying the live block device.
-				commands.append("dd if=/dev/zero of=%s bs=1048576 count=0 seek=%d" % (ROOTFS_IMAGE, ROOTFS_PARTITION_SIZE))
-				commands.append("mkfs.ext4 -F -i 4096 -d %s/root %s" % (self.TMPMOUNTDIR, ROOTFS_IMAGE))
-				commands.append("dd conv=notrunc if=%s of=%s bs=1048576 seek=%d" % (ROOTFS_IMAGE, EMMC_IMAGE, offsets["rootfs1"]))
-				# Any failed step (e.g. no space or FAT 4 GiB limit) must not leave a broken emmc.img behind.
-				self.commandMB.append("(%s) ; RET=$? ; rm -f %s ; [ $RET -eq 0 ] || rm -f %s" % (" && ".join(commands), ROOTFS_IMAGE, EMMC_IMAGE))
-				self.Console.eBatch(self.commandMB, self.Stage3Complete, debug=False)
+				# Leave room for boot/kernel and a 1 MiB margin below the USB flasher's limit.
+				ROOTFS_IMAGE_SIZE = 512 - offsets["rootfs1"] - 1
+				commands.append("dd if=/dev/zero of=%s bs=1048576 count=0 seek=%d" % (ROOTFS_IMAGE, ROOTFS_IMAGE_SIZE))
+				commands.append("mkfs.ext4 -F -b 1024 -i 4096 -d %s/root %s" % (self.TMPMOUNTDIR, ROOTFS_IMAGE))
+				self.Console.ePopen(" && ".join(commands), self.EMMCRootfsCreated, offsets["rootfs1"])
 			elif self.EMMCIMG == "usb_update.bin" and self.ROOTFSSUBDIR.endswith("1"):  # create slot 1 recovery backup image and empty partitions for the remaining slots.
 				print("[ImageManager] %s: Making emmc_partitions.xml" % MODEL)
 				with open("%s/emmc_partitions.xml" % self.TMPDIR, "w") as f:
@@ -1230,6 +1275,64 @@ class ImageBackup(Screen):
 				self.errorCallback(err)
 			return self.session.openWithCallback(self.close, MessageBox, "%s" % err, MessageBox.TYPE_ERROR, timeout=10)
 
+	def EMMCRootfsCreated(self, result, retval, rootfsoffset):
+		print("[ImageManager] eMMC rootfs creation output:\n%s" % result)
+		if retval != 0:
+			self.EMMCBackupComplete(result, retval)
+			return
+		rootfs = path.join(self.TMPDIR, "rootfs.ext4")
+		image = path.join(self.TMPDIR, self.EMMCIMG)
+		try:
+			# Allow Edision's first-boot script to expand the restored, compacted filesystem.
+			self.prepareEMMCImage(rootfs)
+		except OSError as err:
+			print("[ImageManager] Unable to prepare eMMC rootfs: %s" % err)
+			if self.backupJob is not None:
+				self.backupJob.abort()
+			if self.errorCallback:
+				self.errorCallback(err)
+			return self.session.openWithCallback(self.close, MessageBox, _("Unable to create or verify the eMMC recovery image:\n%s") % err, MessageBox.TYPE_ERROR, timeout=10)
+		commands = [
+			"e2fsck -f -n %s" % quote(rootfs),
+			# Keep the full GPT layout, but only embed the bounded filesystem in rootfs1.
+			"dd if=%s of=%s bs=1048576 seek=%d" % (quote(rootfs), quote(image), rootfsoffset)
+		]
+		self.Console.ePopen(" && ".join(commands), self.EMMCBackupComplete)
+
+	def EMMCBackupComplete(self, result, retval, extra_args=None):
+		print("[ImageManager] eMMC creation output:\n%s" % result)
+		image = path.join(self.TMPDIR, self.EMMCIMG)
+		self.emmcBackupError = ""
+		if retval != 0:
+			self.emmcBackupError = _("Unable to create or verify the eMMC recovery image:\n%s") % result
+		else:
+			try:
+				size = path.getsize(image)
+				# USB flashing on osmio4kplus stopped at exactly 512 MiB despite reporting success.
+				if size >= 512 * 1048576:
+					self.emmcBackupError = _("The eMMC recovery image is too large for USB flash (%s bytes).\nIt must be smaller than 512 MiB. No user files have been excluded.") % size
+				elif size <= 12 * 1048576:
+					self.emmcBackupError = _("Unable to create or verify the eMMC recovery image:\n%s") % "Missing rootfs payload"
+				else:
+					print("[ImageManager] eMMC recovery image verified: %s bytes" % size)
+			except OSError as err:
+				self.emmcBackupError = _("Unable to create or verify the eMMC recovery image:\n%s") % err
+		if self.emmcBackupError:
+			print("[ImageManager] %s" % self.emmcBackupError)
+			self.recoveryBackup = False
+			try:
+				if path.exists(image):
+					remove(image)
+			except OSError as err:
+				print("[ImageManager] Unable to remove failed eMMC image: %s" % err)
+		rootfs = path.join(self.TMPDIR, "rootfs.ext4")
+		try:
+			if path.exists(rootfs):
+				remove(rootfs)
+		except OSError as err:
+			print("[ImageManager] Unable to remove temporary rootfs: %s" % err)
+		self.Stage3Complete()
+
 	def Stage3Complete(self, extra_args=None):
 		self.Stage3Completed = True
 		print("[ImageManager] Stage3: Complete.")
@@ -1255,13 +1358,16 @@ class ImageBackup(Screen):
 	def doBackup5(self):
 		print("[ImageManager] Stage5: Moving from work to backup folders")
 		try:
-			if self.EMMCIMG in ("emmc.img", "disk.img") and path.exists("%s/%s" % (self.TMPDIR, self.EMMCIMG)):
+			if self.recoveryEMMC and self.emmcBackupError:
+				print("[ImageManager] %s" % _("Only the image for online flash (ofgwrite) will be created."))
+			elif self.EMMCIMG in ("emmc.img", "disk.img") and path.exists("%s/%s" % (self.TMPDIR, self.EMMCIMG)):
 				if config.imagemanager.recovery.value:
 					move("%s/%s" % (self.TMPDIR, self.EMMCIMG), "%s%s" % (self.MAINDEST, self.EMMCIMG))  # move img partitions eMMC for flash USB recovery.
 			elif self.recoveryEMMC:
 				print("[ImageManager] Stage5: %s could not be created." % self.EMMCIMG)
 				self.recoveryBackup = False
-				self.session.open(MessageBox, _("The eMMC image for USB flash could not be created (not enough space or the backup device does not support files larger than 4 GB).\nOnly the image for online flash (ofgwrite) will be created."), MessageBox.TYPE_ERROR, timeout=20)
+				self.emmcBackupError = _("The eMMC image for USB flash could not be created (not enough space or the backup device does not support files larger than 4 GB).\nOnly the image for online flash (ofgwrite) will be created.")
+				print("[ImageManager] %s" % self.emmcBackupError)
 			if self.EMMCIMG == "usb_update.bin":
 				if path.exists("%s/%s" % (self.TMPDIR, self.EMMCIMG)):
 					move("%s/%s" % (self.TMPDIR, self.EMMCIMG), "%s/%s" % (self.MAINDESTROOT, self.EMMCIMG))
@@ -1331,10 +1437,11 @@ class ImageBackup(Screen):
 							line = defaultprefix + "-" + backupimage + "-" + MODEL + "-" + self.BackupDate
 							fileout.write(line)
 							fileout.close()
-					if self.recoveryBackup:
-						self.session.open(MessageBox, _("Creating image online flash for ofgwrite and recovery eMMC."), MessageBox.TYPE_INFO, timeout=10)
-					else:
-						self.session.open(MessageBox, _("Creating image online flash for ofgwrite."), MessageBox.TYPE_INFO, timeout=10)
+					if not (self.recoveryEMMC and self.emmcBackupError):
+						if self.recoveryBackup:
+							self.session.open(MessageBox, _("Creating image online flash for ofgwrite and recovery eMMC."), MessageBox.TYPE_INFO, timeout=10)
+						else:
+							self.session.open(MessageBox, _("Creating image online flash for ofgwrite."), MessageBox.TYPE_INFO, timeout=10)
 			elif SystemInfo["HasRootSubdir"]:
 				with open(self.MAINDEST + "/force_%s_READ.ME" % MODEL, "w") as fileout:
 					line1 = "Rename the unforce_%s.txt to force_%s.txt and move it to the root of your usb-stick" % (MODEL, MODEL)
